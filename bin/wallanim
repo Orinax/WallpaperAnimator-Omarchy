@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# wallanim - animated wallpapers for Omarchy, from Wallpaper Animator share links
+#
+# Videos are played by Omarchy's own background engine (OWE), the same one that
+# plays the loops some stock themes ship, so they survive shell restarts and
+# updates. `wallanim theme` goes further: it pulls a palette out of the video
+# with Aether and makes it an Omarchy theme, so the terminal, bar and borders
+# follow the wallpaper.
+#
+# Needs: curl jq ffmpeg (ffprobe) aether wl-paste
+set -euo pipefail
+
+DIR="${WALLANIM_DIR:-$HOME/Videos/wallpapers}"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/wallanim"
+THEMES="$HOME/.config/omarchy/themes"
+PACKAGED="${OMARCHY_PACKAGED_THEMES_PATH:-/usr/share/omarchy/themes}"
+CURRENT_BG="$HOME/.local/state/omarchy/current/background"
+CURRENT_THEME_NAME="$HOME/.local/state/omarchy/current/theme.name"
+SITE="https://wallpaperanimator.com/w"
+MEDIA="https://wallpaper-animator.fly.storage.tigris.dev/wallpapers"
+PREFIX="wa-"
+mkdir -p "$DIR" "$CACHE"
+
+die() { echo "wallanim: $*" >&2; exit 1; }
+notify() { command -v omarchy-notification-send >/dev/null && omarchy-notification-send -g 󰸉 "$@" >/dev/null 2>&1 || true; }
+
+is_video() { [[ ${1,,} =~ \.(mp4|m4v|mov|webm|mkv)$ ]]; }
+
+slugify() { tr -cs 'A-Za-z0-9' '-' <<<"${1,,}" | sed 's/^-*//; s/-*$//' | cut -c1-60; }
+
+# Pretty name from a file name: drop the share id and the extension.
+pretty() {
+  local base=${1##*/}
+  base=${base%.*}
+  base=$(sed -E 's/_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$//; s/^[0-9]+-//' <<<"$base")
+  sed -E 's/-/ /g; s/\b(.)/\u\1/g' <<<"$base"
+}
+
+local_videos() {
+  find "$DIR" -maxdepth 1 -type f \
+    \( -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mkv' -o -iname '*.mov' -o -iname '*.m4v' \) 2>/dev/null | sort
+}
+
+packaged_loops() {
+  find "$PACKAGED" -mindepth 4 -maxdepth 4 -path '*/backgrounds/loops/*' -type f 2>/dev/null | sort
+}
+
+# A small still from the video, for the bar popup and the theme picker.
+poster() {
+  local file=$1 key out
+  key=$(printf '%s' "$file" | md5sum | cut -c1-16)
+  out="$CACHE/$key.jpg"
+  if [[ ! -s $out || $file -nt $out ]]; then
+    ffmpeg -nostdin -loglevel error -y -ss 1 -i "$file" -frames:v 1 -vf 'scale=480:-2' "$out" 2>/dev/null \
+      || ffmpeg -nostdin -loglevel error -y -i "$file" -frames:v 1 -vf 'scale=480:-2' "$out" 2>/dev/null || true
+  fi
+  [[ -s $out ]] && printf '%s\n' "$out"
+}
+
+theme_for_local() { printf '%s%s\n' "$PREFIX" "$(slugify "$(pretty "$1")")"; }
+
+# Resolve a name (exact file stem, or any part of the name) to a file.
+resolve() {
+  local q=${1,,} f
+  [[ -f $1 ]] && { realpath "$1"; return; }
+  while IFS= read -r f; do
+    [[ ${f,,} == *"/$q."* ]] && { echo "$f"; return; }
+  done < <(local_videos; packaged_loops)
+  while IFS= read -r f; do
+    [[ $(pretty "$f" | tr '[:upper:]' '[:lower:]') == *"$q"* || ${f##*/} == *"$q"* ]] && { echo "$f"; return; }
+  done < <(local_videos; packaged_loops)
+  die "nothing matches '$1'"
+}
+
+# ---------------------------------------------------------------- add
+
+add_one() {
+  local url=$1 id title name out tmp mime
+  id=$(grep -oiE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' <<<"$url" | head -n1) \
+    || die "no Wallpaper Animator link in: ${url:0:120}"
+  id=${id,,}
+  if out=$(compgen -G "$DIR/*$id.*" | head -n1); [[ -n $out ]]; then
+    echo "already have $(pretty "$out")"
+    return
+  fi
+  title=$(curl -fsSL --max-time 20 --max-filesize 2000000 "$SITE/$id" 2>/dev/null | tr '\n' ' ' \
+    | sed -nE 's/.*<title[^>]*>([^<]*)<\/title>.*/\1/p') || true
+  title=${title% - live wallpaper}
+  title=${title% | Wallpaper Animator}
+  name=$(slugify "$title")
+  out="$DIR/${name:-wallpaper}_$id.mp4"
+  tmp="$out.part"
+  curl -fL --max-time 900 --max-filesize 1500000000 --progress-bar -o "$tmp" "$MEDIA/$id/video.mp4" \
+    || { rm -f "$tmp"; die "download failed for $id"; }
+  mime=$(file -b --mime-type "$tmp")
+  [[ $mime == video/* ]] || { rm -f "$tmp"; die "$id did not download as a video ($mime)"; }
+  mv "$tmp" "$out"
+  poster "$out" >/dev/null || true
+  echo "saved $(pretty "$out")"
+  notify "Wallpaper added" "$(pretty "$out")"
+}
+
+cmd_add() {
+  local urls=("$@")
+  if ((${#urls[@]} == 0)); then
+    command -v wl-paste >/dev/null || die "usage: wallanim add URL..."
+    mapfile -t urls < <(wl-paste --no-newline --type text 2>/dev/null | head -c 20000 | grep -oE 'https?://[^[:space:]]+' || true)
+    ((${#urls[@]})) || { notify "No link on the clipboard" "Copy a Wallpaper Animator share link first."; die "no link on the clipboard"; }
+  fi
+  local u rc=0
+  for u in "${urls[@]}"; do add_one "$u" || rc=1; done
+  return $rc
+}
+
+# ---------------------------------------------------------------- list
+
+cmd_list() {
+  local json=false f cur theme_name
+  [[ ${1:-} == --json ]] && json=true
+  cur=$(readlink -f "$CURRENT_BG" 2>/dev/null || true)
+  theme_name=$(cat "$CURRENT_THEME_NAME" 2>/dev/null || true)
+  {
+    while IFS= read -r f; do
+      local t; t=$(theme_for_local "$f")
+      jq -nc --arg file "$f" --arg name "$(pretty "$f")" --arg poster "$(poster "$f" || true)" \
+        --arg theme "$t" --argjson themed "$([[ -d $THEMES/$t ]] && echo true || echo false)" \
+        --argjson current "$([[ $(readlink -f "$f") == "$cur" ]] && echo true || echo false)" \
+        --argjson themeCurrent "$([[ $theme_name == "$t" ]] && echo true || echo false)" \
+        '{file:$file, name:$name, poster:$poster, source:"mine", theme:$theme, themed:$themed, current:$current, themeCurrent:$themeCurrent}'
+    done < <(local_videos)
+    while IFS= read -r f; do
+      local t=${f#"$PACKAGED/"}; t=${t%%/*}
+      jq -nc --arg file "$f" --arg name "$(pretty "$f")" --arg poster "$(poster "$f" || true)" \
+        --arg theme "$t" \
+        --argjson current "$([[ $(readlink -f "$f") == "$cur" || $cur == */"$t"/backgrounds/loops/"${f##*/}" ]] && echo true || echo false)" \
+        --argjson themeCurrent "$([[ $theme_name == "$t" ]] && echo true || echo false)" \
+        '{file:$file, name:$name, poster:$poster, source:"omarchy", theme:$theme, themed:true, current:$current, themeCurrent:$themeCurrent}'
+    done < <(packaged_loops)
+  } | if $json; then jq -sc .; else jq -r '"\(.source)\t\(.name)\(if .current then "  *" else "" end)"'; fi
+}
+
+# ---------------------------------------------------------------- play / theme
+
+cmd_set() {
+  [[ -n ${1:-} ]] || die "usage: wallanim set NAME"
+  local f; f=$(resolve "$1")
+  is_video "$f" || die "not a video: $f"
+  omarchy-theme-bg-set "$f"
+  echo "playing $(pretty "$f")"
+}
+
+# Build (or rebuild) an Omarchy theme whose colors come from the video.
+build_theme() {
+  local f=$1 t=$2 dir frame palette bg fg
+  dir="$THEMES/$t"
+  frame="$CACHE/frame-$t.png"
+  ffmpeg -nostdin -loglevel error -y -ss 2 -i "$f" -frames:v 1 -vf 'scale=1280:-2' "$frame" 2>/dev/null \
+    || ffmpeg -nostdin -loglevel error -y -i "$f" -frames:v 1 -vf 'scale=1280:-2' "$frame" \
+    || die "could not read a frame from $f"
+  command -v aether >/dev/null || die "aether is needed to pull colors out of a video"
+  palette=$(aether --extract-palette "$frame" 2>/dev/null | sed -nE 's/^ *([0-9]+): *(#[0-9A-Fa-f]{6}).*/\1 \2/p')
+  (( $(wc -l <<<"$palette") >= 16 )) || die "aether returned no palette for $f"
+  declare -A c
+  local n hex
+  while read -r n hex; do c[$n]=${hex,,}; done <<<"$palette"
+  bg=${c[0]}; fg=${c[15]}
+
+  mkdir -p "$dir/backgrounds"
+  {
+    echo "# Generated by wallanim from $(pretty "$f")"
+    echo "accent = \"${c[12]}\""
+    echo "cursor = \"$fg\""
+    echo "foreground = \"$fg\""
+    echo "background = \"$bg\""
+    echo "selection_foreground = \"$fg\""
+    echo "selection_background = \"${c[8]}\""
+    echo
+    for n in $(seq 0 15); do echo "color$n = \"${c[$n]}\""; done
+  } >"$dir/colors.toml"
+  find "$dir/backgrounds" -maxdepth 1 -type l -delete
+  ln -sf "$f" "$dir/backgrounds/1-${f##*/}"
+  cp -f "$frame" "$dir/preview.png"
+}
+
+cmd_theme() {
+  [[ -n ${1:-} ]] || die "usage: wallanim theme NAME"
+  local f t; f=$(resolve "$1")
+  if [[ $f == "$PACKAGED"/* ]]; then
+    # A stock loop: use the theme it ships with, then put the loop on.
+    t=${f#"$PACKAGED/"}; t=${t%%/*}
+    omarchy-theme-set "$t"
+    omarchy-theme-bg-set "$HOME/.local/state/omarchy/current/theme/backgrounds/loops/${f##*/}" 2>/dev/null \
+      || omarchy-theme-bg-set "$f"
+  else
+    t=$(theme_for_local "$f")
+    build_theme "$f" "$t"
+    omarchy-theme-set "$t"
+  fi
+  echo "theme $t with $(pretty "$f")"
+}
+
+cmd_remove() {
+  [[ -n ${1:-} ]] || die "usage: wallanim remove NAME"
+  local f t; f=$(resolve "$1")
+  [[ $f == "$DIR"/* ]] || die "only your own downloads can be removed"
+  t=$(theme_for_local "$f")
+  [[ $(cat "$CURRENT_THEME_NAME" 2>/dev/null) == "$t" ]] && die "$t is the current theme; switch themes first"
+  [[ $(readlink -f "$CURRENT_BG" 2>/dev/null) == "$f" ]] && die "it is on screen; pick another wallpaper first"
+  rm -f "$f" "$CACHE/$(printf '%s' "$f" | md5sum | cut -c1-16).jpg"
+  [[ -n $t && $t == "$PREFIX"* && -d $THEMES/$t ]] && rm -rf "${THEMES:?}/$t"
+  echo "removed $(pretty "$f")"
+}
+
+case "${1:-help}" in
+  add)     shift; cmd_add "$@" ;;
+  list)    shift; cmd_list "$@" ;;
+  set|play) shift; cmd_set "$@" ;;
+  theme)   shift; cmd_theme "$@" ;;
+  remove)  shift; cmd_remove "$@" ;;
+  build)   shift; f=$(resolve "${1:?usage: wallanim build NAME}"); t=$(theme_for_local "$f"); build_theme "$f" "$t"; echo "$t" ;;
+  pause)   owe pause ;;
+  resume)  owe resume ;;
+  next)    f=$(local_videos | awk -v c="$(readlink -f "$CURRENT_BG")" 'NR==1{first=$0} hit{print; done=1; exit} $0==c{hit=1} END{if(!done) print first}')
+           [[ -n $f ]] || die "no videos in $DIR"; cmd_set "$f" ;;
+  dir)     echo "$DIR" ;;
+  *)       cat <<EOF
+usage: wallanim COMMAND
+  add [URL...]    save Wallpaper Animator share links (no URL: read the clipboard)
+  list [--json]   your videos, then the loops Omarchy's themes ship
+  set NAME        play it as the background (part of a name is enough)
+  theme NAME      play it and recolor the desktop to match
+  next            play your next video
+  pause | resume  pause or resume the video
+  remove NAME     delete one of your downloads and its theme
+Videos live in $DIR; any video you drop there works too.
+EOF
+           [[ ${1:-help} == help || ${1:-} == -h || ${1:-} == --help ]] ;;
+esac

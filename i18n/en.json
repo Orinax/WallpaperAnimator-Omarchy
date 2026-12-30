@@ -1,0 +1,21 @@
+{
+  "title": "Animated wallpapers",
+  "tooltip.playing": "Playing %1",
+  "tooltip.idle": "Animated wallpapers",
+  "tooltip.hint": "Click to choose · Right-click for next · Middle-click to pause",
+  "action.add": "Paste link",
+  "action.addHint": "Add the Wallpaper Animator share link on the clipboard",
+  "action.pause": "Pause the video",
+  "action.resume": "Resume the video",
+  "action.folder": "Open the wallpapers folder",
+  "busy.adding": "Downloading…",
+  "busy.playing": "Switching…",
+  "busy.theming": "Recoloring the desktop to match %1…",
+  "tile.themeMine": "Play and recolor the desktop to match",
+  "tile.themeStock": "Play with the %1 theme",
+  "section.mine": "Mine",
+  "section.stock": "From Omarchy themes",
+  "empty": "Nothing saved yet. In Wallpaper Animator, press Share on a wallpaper, copy the link, then press Paste link.",
+  "footer": "Click a wallpaper to play it. Right-click, or the palette button, to recolor the desktop to match.",
+  "error.generic": "Something went wrong"
+}

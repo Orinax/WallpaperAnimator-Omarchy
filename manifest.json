@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "orinax.wallanim",
+  "name": "Animated Wallpapers",
+  "version": "1.0.0",
+  "author": "Orinax",
+  "description": "Pick, add and theme video wallpapers from Wallpaper Animator share links",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Animated Wallpapers",
+    "description": "Pick, add and theme video wallpapers",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
